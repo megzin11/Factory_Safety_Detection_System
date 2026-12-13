@@ -16,3 +16,10 @@ venv/
 .vscode/
 .DS_Store
 Thumbs.db
+# Local experiments and machine-specific files
+experimental_results.zip
+environment_snapshot.txt
+*.csv
+*.run.json
+runs/
+zone_preview.jpg

@@ -1,0 +1,32 @@
+{
+  "audited_commit": "8fbf423c77d51df8dbda38d965df8aed95af3e95",
+  "reported_environment_after_runs": {
+    "python": "3.15.0",
+    "torch": "2.15.0+cpu",
+    "opencv": "5.0.0",
+    "ultralytics": "8.4.208",
+    "numpy": "2.5.4",
+    "psutil": "7.2.2"
+  },
+  "csv_sha256": {
+    "eval_video2/xai_eval_curves.csv": "15407a7400ca0c5653b571226c00b01391a36bd25033ad187d349a852cca9607",
+    "eval_video2/xai_eval_per_frame.csv": "ed74b64635f08204c55848dba63614124ec66d4b4b6f50e41f9c7718cf7ae025",
+    "eval_video2/xai_eval_summary.csv": "9e6747ec3b1113e907e56eac3da2f340b588a4e704e2d17cf50ce057bf778992",
+    "eval_video3/xai_eval_curves_video3.csv": "d74e541b1686bde023fd2e9f18967b775c940bd451db03793380b82d04623ad9",
+    "eval_video3/xai_eval_per_frame_video3.csv": "329c323a059e94f27636e15831213813d0aeca320a3042236c9ac00caf5e4173",
+    "eval_video3/xai_eval_summary_video3.csv": "c0a2534bd00e34a9d6b84f1e020675f0fdf39c9b6f43c899abbcd4b5012feb28",
+    "eval_video4/xai_eval_curves_video4.csv": "1f0961f6737a525bf42ab8c14fefc47f72475b52e3e9bce0054a2af8d1c5ef5b",
+    "eval_video4/xai_eval_per_frame_video4.csv": "25b6b3559ba8977a72ae0b5024b9bf2eddff29aad7e19f89b505224d51b7d3ea",
+    "eval_video4/xai_eval_summary_video4.csv": "c44e9df759fa14d5ce2de05eea99d211fbe8f53a35d6913fa0fe68884e85627b",
+    "eval_video5/xai_eval_curves_video5.csv": "58b7793b40e716204c893e35431dcdcd0d1082051139de6b2577e896dc763556",
+    "eval_video5/xai_eval_per_frame_video5.csv": "92df0d23612a87954f077391a0d3d27704390d748ec8d4dd2d4d22a5f8a7bdc1",
+    "eval_video5/xai_eval_summary_video5.csv": "33aaeb1231f0d666bc306c666f6aa71fb51fd9120eb9e3bc2e1d5819eb9e32e4",
+    "telemetry_log.csv": "d9c165bb4092a8ecf204375ef75eb772bcdd08b69f1c9f37670829fb89290fca",
+    "tele_noxai.csv": "c9a2450e3bf4451775b003c273c3a04af429cd982cc264983c4d87d1df38d52f",
+    "tele_xai.csv": "410eb26d7e6c4d4c1f66041b5bada7e354d2bcc7b09fde4c6eeac1f9315f404a",
+    "tele_xai2.csv": "1920666fde2ee7920b2b022a632d5f2a3c6ab8483e1264a074035e1602e056f5",
+    "xai_eval_curves.csv": "3b37458a310b4a9ed3283d8520b9cdda3a684de74155ce4d19d6f242e43beb94",
+    "xai_eval_per_frame.csv": "07d59ec7faacfd2c09eb4f91d45df209e9e522b4a2b78bcb6446460055aa678c",
+    "xai_eval_summary.csv": "aede188b62736a2911793fe84c199446013467d6ebe31a5599922fe481227d61"
+  }
+}

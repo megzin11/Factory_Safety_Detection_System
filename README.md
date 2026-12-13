@@ -15,27 +15,28 @@ Python 3.15, CPU only. All numbers below come from that machine.
 > Status: Selected portfolio project from Larger projects I did in my current role, not a benchmark. Clips are short, and energy is modelled, not measured.
 > See [Limitations](#limitations).
 
-## Results
+## Historical results (V1)
+
+These exploratory scores predate the fixed-anchor protocol. The earlier code could change
+prediction targets between layers and scored six empty maps. The table averages scenes equally.
+The first column matches the files in eval_video2. The overlapping root pilot is excluded.
+Source footage identities remain unverified. V2 has no new footage results yet.
+
 
 Four factory clips, 32 breach frames. Faithfulness = insertion AUC minus deletion AUC
-(higher is better; a random ordering scores about 0; the box-location oracle is a ceiling, not a competitor).
+(higher is better; the box prior is a location-informed reference).
 
-| Explanation | Clip 1 | Clip 3 | Clip 4 | Clip 5 | Mean | Worst clip |
+| Explanation | Video 2 | Clip 3 | Clip 4 | Clip 5 | Mean | Worst clip |
 |---|---|---|---|---|---|---|
-| Grad-CAM, layer 21 (default) | 0.11 | 0.67 | 0.72 | 0.53 | **0.51** | **0.11** |
+| Grad-CAM, layer 21 (V1 default) | 0.11 | 0.67 | 0.72 | 0.53 | **0.51** | **0.11** |
 | Grad-CAM, layer 18 | 0.35 | 0.40 | 0.03 | 0.44 | 0.31 | 0.03 |
 | Grad-CAM, layer 15 | 0.33 | 0.41 | -0.18 | 0.35 | 0.23 | -0.18 |
 | "auto" (layer feeding the winning head) | 0.35 | 0.40 | 0.03 | 0.53 | 0.33 | 0.03 |
-| Box-location oracle | 0.93 | 0.95 | 0.94 | 0.91 | 0.93 | 0.91 |
+| Random | 0.003 | 0.043 | −0.039 | −0.114 | −0.027 | −0.114 |
+| Box prior | 0.93 | 0.95 | 0.94 | 0.91 | 0.93 | 0.91 |
 
-What this shows:
-
-- **No fixed layer is reliably best.** Layer 21 has the best mean and the best worst case, but is close to
-  random on clip 1, where layer 18 wins.
-- **Matching the layer to the detection scale did not help.** The hypothesis that the best layer follows the
-  head that produced the winning detection was tested and rejected (`--cam-layer auto` is kept for reproducibility).
-- **Maps are informative but diffuse.** Every layer stays far below the oracle, and some maps also highlight
-  machinery away from the person.
+Layer 21 led on the four-scene mean. Omitting video 4 reduced its advantage over
+auto from 0.183 to 0.011. This sensitivity and the V1 target mismatch limit inference about layers.
 
 Cost of explanation (one 658-frame clip, 416 px input, stride 2, 4 threads):
 
@@ -49,9 +50,20 @@ Cost of explanation (one 658-frame clip, 416 px input, stride 2, 4 threads):
 Lesson learned: my first overlay implementation made the explained run 38% slower, more than the
 explanation itself. Rendering cost must be measured separately from the explanation (the run summary now does).
 
-Energy (modelled, CPU package only): about 0.3-0.8 J per frame on this machine. The same workload emits roughly
-14-29x more CO2 on the Egyptian grid than on the French one, depending on the intensity source (see
-`energy_report.py` for values and sources; verify them before quoting).
+Using system CPU utilization and assumed power, the baseline model gives 0.323–0.803 J/frame
+and the second XAI run gives 0.351–0.874 J/frame. These single runs include background activity.
+The CSVs cannot establish which implementation change caused the timing difference.
+
+## Reproduction checks
+
+Run these from the project directory. The second command requires the private V1 archive.
+The manifest stores hashes and reported package versions after the experiments.
+Keep the ZIP outside version control.
+
+```bash
+python -m unittest discover -s tests -v
+python verify_baseline.py experimental_results.zip
+```
 
 ## Files
 
@@ -59,7 +71,7 @@ Energy (modelled, CPU package only): about 0.3-0.8 J per frame on this machine. 
 |---|---|
 | `main.py` | The pipeline: detection, exclusion zone, Grad-CAM overlay, telemetry thread |
 | `evaluate_xai.py` | Deletion/insertion faithfulness evaluation against random and box-location baselines |
-| `energy_report.py` | Converts `telemetry_log.csv` into modelled energy and CO2, with low/central/high power scenarios |
+| `energy_report.py` | Converts `telemetry_v2.csv` into modelled energy and CO2, with low/central/high power scenarios |
 | `resize_video.py` | Downscales a clip with OpenCV (no ffmpeg needed) |
 | `requirements.txt` | Dependencies (install PyTorch first, see the file header) |
 
@@ -75,12 +87,12 @@ python resize_video.py clip.mp4 clip_720.mp4 1280
 # 2) pick the exclusion zone by clicking its FLOOR footprint on frame 1; prints a --zone string
 python main.py --video clip_720.mp4 --pick-zone
 
-# 3) run the pipeline (writes output_safety.mp4 and telemetry_log.csv)
+# 3) run the pipeline (writes output_v2.mp4 and telemetry_v2.csv)
 python main.py --video clip_720.mp4 --zone "x1,y1;x2,y2;x3,y3;x4,y4" --mode foot \
     --device cpu --imgsz 416 --stride 2 --threads 4 --xai-every 5 --show
 
 # same run without explanations, for energy comparisons
-python main.py --video clip_720.mp4 --zone "..." --mode foot --device cpu --imgsz 416 --stride 2 --threads 4 --no-xai
+python main.py --video clip_720.mp4 --zone "..." --mode foot --device cpu --imgsz 416 --stride 2 --threads 4 --no-xai --output baseline_v2.mp4 --telemetry baseline_v2.csv
 ```
 
 Zone tips: coordinates are pixels of the original frame (x right, y down, origin top-left). Draw the floor
@@ -100,24 +112,33 @@ Methods compared: Grad-CAM from layers 15, 18, 21 and "auto", a box-location ora
 ### Energy and carbon
 
 ```bash
-python energy_report.py telemetry_log.csv
-python energy_report.py telemetry_log.csv --p-idle 2.5 --p-max 17   # use measured package power if you have it
+python energy_report.py telemetry_v2.csv
+python energy_report.py telemetry_v2.csv --p-idle 2.5 --p-max 17   # use measured package power if you have it
 ```
 
 Model: `P = P_idle + (P_max - P_idle) * CPU_utilisation`, `E = sum(P * dt)`, `CO2 = E[kWh] * grid intensity`.
 Three assumed scenarios are reported (low 1.5/10 W, central 2/15 W, high 3/25 W); quote the range.
 
-## Method notes
+## Fixed-anchor protocol (V2)
 
-- **Grad-CAM for a detector.** The explained score is the highest "person" confidence among anchors whose centre
-  lies inside the breaching person's box; gradients are taken at one of three detector layers (15, 18, 21).
-  A fixed layer only receives gradient from the detection heads it feeds, so the explained anchors are restricted
-  to those scales.
-- **Faithfulness.** Frames are split into a 16x16 grid; cells are ranked by importance and deleted (grey) or
-  restored (from a blurred frame) step by step; the score is the same breaching person's confidence, normalised
-  by its value on the intact frame. AUCs are averaged over frames.
-- **Telemetry.** A background thread samples system and process CPU, RAM and (if present) NVIDIA GPU every second.
-  GPU columns are empty on machines without an NVIDIA GPU.
+- The detector and attribution model use square padding. Match the selected person box to
+  the decoded proposal with greatest IoU (at least 0.5, confidence breaks ties).
+  This is a proxy for the selected detection. The detection API does not expose its raw index.
+- Hold that index fixed across layers and perturbations. This measures sensitivity of the original
+  class score, not whether another proposal takes over. Grad-CAM explains the person score.
+  Polygon membership is a separate geometric decision.
+- The default auto layer follows the matched head. A P4 target cannot be explained through
+  layer 21. Disconnected, unmatched, low-score (<0.05) and empty cases have blank AUCs.
+  Report coverage. Compare methods on the intersection of valid frames for each pair,
+  since the summary means may use different subsets.
+- Draw only on freshly explained detector frames. Each breach starts a new schedule.
+  With stride 2 and interval 5, a continuous breach starting at 0 gets maps at 0, 6, 10, 16…
+  Skipped detector frames still repeat the preceding zone decision.
+- Telemetry samples describe preceding intervals including the final partial interval.
+  Run metadata is local in a .run.json sidecar. Use new output paths for every trial.
+  Check metadata for local paths before sharing.
+- V2 results and runtime are not interchangeable with V1. Validate on the original clips
+  before drawing conclusions about latency, explanation quality or event accuracy.
 
 ## Limitations
 

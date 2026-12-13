@@ -13,6 +13,7 @@ Usage:
 """
 
 import argparse
+import math
 import csv
 from datetime import datetime
 from pathlib import Path
@@ -38,10 +39,11 @@ TIME_CANDIDATES = (
     "elapsed_s", "elapsed", "t", "time_s", "seconds", "timestamp", "time", "ts"
 )
 CPU_CANDIDATES = (
+    "cpu_percent_system",
     "sys_cpu_pct", "system_cpu_pct", "cpu_pct", "cpu_percent",
     "cpu_util", "cpu_utilisation", "cpu_utilization", "cpu"
 )
-FRAME_CANDIDATES = ("frames", "frame", "frame_idx", "frame_count")
+FRAME_CANDIDATES = ("frames_processed", "frames", "frame", "frame_idx", "frame_count")
 
 
 def pick_column(headers: list[str], candidates: tuple[str, ...]) -> str | None:
@@ -79,11 +81,8 @@ def load_telemetry(csv_path: Path, time_col: str | None, cpu_col: str | None):
             if not raw_cpu:
                 continue
             cpu_val = float(raw_cpu)
-            # Normalize if logged as 0..1 fraction instead of 0..100 percentage
-            if 0.0 <= cpu_val <= 1.0 and max(cpus + [cpu_val]) <= 1.0:
-                pass
             cpus.append(cpu_val)
-            times.append(parse_time(row[t_col]) if t_col and row.get(t_col) else float(idx))
+            times.append(parse_time(row[t_col]) if t_col and row.get(t_col) else float(idx+1))
             if f_col and (row.get(f_col) or "").strip():
                 try:
                     last_frame = int(float(row[f_col]))
@@ -93,20 +92,27 @@ def load_telemetry(csv_path: Path, time_col: str | None, cpu_col: str | None):
     if not cpus:
         raise SystemExit(f"No valid telemetry rows found in {csv_path}.")
 
-    # Convert 0..100% values to 0..1 utilization
-    scale = 100.0 if max(cpus) > 1.0 else 1.0
-    utils = [min(max(c / scale, 0.0), 1.0) for c in cpus]
+    if t_col and t_col.lower() in ("timestamp","time","ts"):
+        # No recorded origin for absolute clocks. Integrate only observed intervals.
+        times = [t-times[0] for t in times]
+    scale = 100.0 if max(cpus)>1 or "percent" in c_col.lower() or "pct" in c_col.lower() else 1.0
+    utils = [c/scale for c in cpus]
+    if any(not 0 <= u <= 1 for u in utils):
+        raise ValueError("Expected system utilization between 0 and 100 percent")
     return times, utils, last_frame, (t_col or "row_index(1Hz)"), c_col
 
 
 def integrate_energy_joules(times: list[float], utils: list[float], p_idle: float, p_max: float) -> float:
-    if len(times) == 1:
-        return (p_idle + (p_max - p_idle) * utils[0]) * 1.0
-    dts = [max(times[i] - times[i - 1], 0.0) for i in range(1, len(times))]
-    positive_dts = [d for d in dts if d > 0]
-    median_dt = sorted(positive_dts)[len(positive_dts) // 2] if positive_dts else 1.0
-    dts.append(median_dt)  # hold last sample for one sampling interval
-    return sum((p_idle + (p_max - p_idle) * u) * dt for u, dt in zip(utils, dts))
+    if not times or len(times) != len(utils):
+        raise ValueError("Expected matching nonempty time and utilization arrays")
+    energy = previous = 0.0
+    for t, u in zip(times, utils):
+        if not math.isfinite(t) or t < previous:
+            raise ValueError("Expected monotonic elapsed seconds")
+        # psutil reports utilization since the preceding call, including the final partial interval.
+        energy += (p_idle + (p_max - p_idle)*u) * (t-previous)
+        previous = t
+    return energy
 
 
 def main():
@@ -122,8 +128,10 @@ def main():
     times, utils, inferred_frames, t_col, c_col = load_telemetry(
         args.csv_path, args.time_col, args.cpu_col
     )
-    duration_s = (times[-1] - times[0]) if len(times) > 1 else float(len(times))
-    mean_cpu_pct = 100.0 * sum(utils) / len(utils)
+    duration_s = times[-1]
+    if duration_s <= 0:
+        parser.error("Need a positive observed duration")
+    mean_cpu_pct = 100 * integrate_energy_joules(times, utils, 0, 1) / duration_s
     frames = args.frames or inferred_frames
 
     print(f"File: {args.csv_path.name} | Samples: {len(utils)} | Duration: {duration_s:.1f} s")
@@ -158,9 +166,7 @@ def main():
 
     eg = GRID_INTENSITIES["Egypt (Ember 2025, lifecycle generation)"]
     fr_lc = GRID_INTENSITIES["France (Ember 2025, lifecycle generation)"]
-    fr_dir = GRID_INTENSITIES["France (RTE 2025, direct generation only)"]
-    print("-" * 74)
-    print(f"Egypt vs France ratio: {eg / fr_lc:.1f}x (Ember lifecycle) to {eg / fr_dir:.1f}x (vs RTE direct)")
+    print(f"Egypt vs France ratio: {eg / fr_lc:.1f}x (Ember lifecycle assumptions)")
 
 
 if __name__ == "__main__":
