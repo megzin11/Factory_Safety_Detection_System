@@ -1,0 +1,18 @@
+# Videos & raw stock footage
+*.mp4
+*.avi
+*.mov
+*.mkv
+
+# Model weights (auto-downloaded by Ultralytics)
+*.pt
+*.onnx
+
+# Python / IDE / OS
+__pycache__/
+*.pyc
+.venv/
+venv/
+.vscode/
+.DS_Store
+Thumbs.db

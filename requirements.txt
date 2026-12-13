@@ -1,0 +1,6 @@
+# Install CPU PyTorch first:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+ultralytics>=8.0.0
+opencv-python>=4.9.0
+numpy>=1.26.0
+psutil>=5.9.0
