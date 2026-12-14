@@ -2,22 +2,14 @@
 """
 Safety Vision MVP  --  fixed-camera exclusion-zone monitoring
 =============================================================
-Portfolio project for the IPCVAI Erasmus Mundus Master.
+This independent prototype combines three components.
 
-Three modules run together on one MP4 file:
-
-  Module 1  Edge inference     YOLOv8-nano + OpenCV, polygon exclusion zone, BREACH state.
-            (Madrid semester: low-resource inference, memory/compute bottlenecks)
-
-  Module 2  XAII layer         Grad-CAM taken from the last conv block feeding the YOLO head,
-            computed only on BREACH frames and overlaid on the output video.
-            (Bordeaux semester: explainable AI for images)
-
-  Module 3  Telemetry          Background thread, 1 Hz, CPU / RAM / GPU -> telemetry_log.csv.
-            (Bordeaux semester: AI & sustainability, energy / carbon modelling)
-
-Everything is synchronous and single-process except the telemetry thread, which is
-the only place concurrency is genuinely needed (sampling must not depend on frame rate).
+1. YOLOv8n detects people and a polygon rule checks for zone entry.
+2. Grad-CAM explains the matched person score on selected breach frames.
+   By default the detection scale determines the layer. Disconnected
+   gradients and empty maps produce no overlay.
+3. A background thread samples system utilization for energy estimates.
+   The default telemetry file is telemetry_v2.csv.
 
 Typical usage
 -------------
@@ -44,6 +36,7 @@ import time
 from datetime import datetime
 
 import cv2
+from protocol import match_anchor, resolve_layer, explain_now, write_metadata
 import numpy as np
 import psutil
 import torch
@@ -67,24 +60,8 @@ DEFAULT_ZONE = [(420, 300), (780, 300), (780, 620), (420, 620)]
 PERSON_CLASS_ID = 0          # COCO class 0 = person
 DEFAULT_WEIGHTS = "yolov8n.pt"
 
-# Index of the layer whose activations Grad-CAM uses.
-# In YOLOv8 the Detect head (index 22) consumes layers 15 (P3, stride 8),
-# 18 (P4, stride 16) and 21 (P5, stride 32). A fixed layer only receives gradient from the
-# heads it feeds, so the explained score is restricted to anchors from those scales
-# (see YoloGradCAM.first_anchor): layer 15 -> P3/P4/P5, layer 18 -> P4/P5, layer 21 -> P5.
-#
-# EVIDENCE (evaluate_xai.py, deletion/insertion faithfulness, 4 factory clips, 32 frames total;
-# mean of insertion-minus-deletion per clip, higher is better; random is about 0):
-#                 clip1  clip3  clip4  clip5 | mean  worst clip
-#     layer 21    0.11   0.67   0.72   0.53  | 0.51  0.11
-#     layer 18    0.35   0.40   0.03   0.44  | 0.31  0.03
-#     layer 15    0.33   0.41  -0.18   0.35  | 0.23 -0.18
-#     auto        0.35   0.40   0.03   0.53  | 0.33  0.03
-# Layer 21 has the best mean AND the best worst case, so it is the default. It is NOT universally
-# best (near random on clip 1, where layer 18 wins), and all layers stay far below a box-location
-# oracle (0.91-0.95). "auto" (layer feeding the head of the winning detection) did not help:
-# the winning head does not follow person size. It is kept as an opt-in for reproducibility.
-DEFAULT_CAM_LAYER = 21
+# Match the target head by default to avoid disconnected feature layers.
+DEFAULT_CAM_LAYER = "auto"
 
 BREACH_COLOR = (0, 0, 255)   # BGR red
 SAFE_COLOR = (0, 200, 0)     # BGR green
@@ -132,7 +109,7 @@ class TelemetryLogger(threading.Thread):
         vm = psutil.virtual_memory()
         row = {
             "timestamp": datetime.now().isoformat(timespec="seconds"),
-            "elapsed_s": round(time.time() - self._t0, 2),
+            "elapsed_s": round(time.perf_counter() - self._t0, 6),
             # interval=None => non-blocking, measures since the previous call (~1 s ago)
             "cpu_percent_system": psutil.cpu_percent(interval=None),
             "cpu_percent_process": self._proc.cpu_percent(interval=None),
@@ -161,7 +138,7 @@ class TelemetryLogger(threading.Thread):
         return row
 
     def run(self):
-        self._t0 = time.time()
+        self._t0 = time.perf_counter()
         psutil.cpu_percent(interval=None)   # prime: the first call always returns 0.0
         self._proc.cpu_percent(interval=None)
         with open(self.csv_path, "w", newline="") as f:
@@ -182,21 +159,8 @@ class YoloGradCAM:
     """
     Grad-CAM adapted to an object detector.
 
-    A classifier has one score per class; YOLO has thousands of candidate boxes.
-    The explained score is the highest 'person' confidence over the candidate anchors
-    (restricted to anchors inside the breaching person's box when `target_box` is given):
-        y_c = max_i  P(person | anchor i)
-    then   alpha_k = mean_{x,y} d y_c / d A^k      (importance of feature map k)
-           CAM     = ReLU( sum_k alpha_k * A^k )   (A = activations of the chosen layer)
-    (Selvaraju et al., Grad-CAM, ICCV 2017.)
-
-    LAYER CHOICE
-      layer_idx = 15 / 18 / 21 : fixed layer (feeds the P3 / P4 / P5 detection head).
-      layer_idx = "auto"       : head-matched. The winning anchor belongs to ONE detection scale
-                                 (P3 small, P4 medium, P5 large person); the layer feeding that
-                                 head is used. Its gradient is non-zero by construction, so the
-                                 "wrong layer for this person size" failure cannot occur.
-                                 `last_info` reports which scale/layer was used.
+    Match one YOLOv8n proposal by IoU on the intact frame. Keep its raw index
+    fixed across layers. Return None plus last_info for unavailable maps.
 
     Design note: this uses its OWN copy of the network. Ultralytics' predict() runs under
     torch.inference_mode and fuses Conv+BN in place; tensors created that way cannot be
@@ -214,14 +178,11 @@ class YoloGradCAM:
         self.net = YOLO(weights).model.to(device).eval()   # DetectionModel (torch.nn.Module)
         # Detect output anchors are concatenated P3 | P4 | P5. A layer only receives gradient from
         # the heads it feeds, so a fixed layer may only explain anchors from those scales.
-        self.n3, self.n4 = (imgsz // 8) ** 2, (imgsz // 16) ** 2
-        self.first_anchor = 0 if self.auto else {
-            15: 0, 18: self.n3, 21: self.n3 + self.n4}.get(self.layer_idx, 0)
+        resolve_layer(0, imgsz, layer_idx)
         self._acts = {}                                     # layer index -> last activations
         hooked = set(self.SCALE_LAYERS) | (set() if self.auto else {self.layer_idx})
         for li in sorted(hooked):
             self.net.model[li].register_forward_hook(self._make_hook(li))
-        self._warned_empty = False
         self.last_info = {}                                 # {"scale": "P4", "layer": 18}
 
     def _make_hook(self, layer_index):
@@ -240,15 +201,8 @@ class YoloGradCAM:
         canvas[top:top + nh, left:left + nw] = cv2.resize(frame_bgr, (nw, nh))
         return canvas, (top, left, nh, nw)
 
-    def __call__(self, frame_bgr, target_box=None):
-        """
-        Returns a float32 heatmap in [0,1] with the same HxW as the input frame.
-
-        target_box: optional (x1, y1, x2, y2) in ORIGINAL-frame pixels. If given, the explained
-        score is the best 'person' anchor whose centre lies inside that box, so the map explains
-        THIS person (the one breaching the zone) instead of whichever person scores highest
-        anywhere in the frame.
-        """
+    def __call__(self, frame_bgr, target_box, match=None):
+        self.last_info = {"status": "no_match"}
         h, w = frame_bgr.shape[:2]
         canvas, (top, left, nh, nw) = self._letterbox(frame_bgr)
         rgb = np.ascontiguousarray(canvas[:, :, ::-1].transpose(2, 0, 1))
@@ -261,26 +215,28 @@ class YoloGradCAM:
             if not torch.is_tensor(pred) or pred.shape[1] <= 4 + PERSON_CLASS_ID:
                 raise RuntimeError("Unexpected YOLO output format; Grad-CAM needs the raw "
                                    "(1, 4+nc, N) prediction tensor (YOLOv8 detect model).")
-            person_scores = pred[0, 4 + PERSON_CLASS_ID]           # one score per anchor
-            idx = torch.arange(person_scores.numel(), device=person_scores.device)
-            valid = idx >= self.first_anchor                        # scales that reach the layer
-            if target_box is not None:
-                r = nh / h                                          # original -> letterboxed scale
-                bx1, by1 = target_box[0] * r + left, target_box[1] * r + top
-                bx2, by2 = target_box[2] * r + left, target_box[3] * r + top
-                cx, cy = pred[0, 0].detach(), pred[0, 1].detach()   # anchor centres (input pixels)
-                inside = (cx >= bx1) & (cx <= bx2) & (cy >= by1) & (cy <= by2) & valid
-                if bool(inside.any()):
-                    valid = inside
-            masked = torch.where(valid, person_scores, torch.full_like(person_scores, -1.0))
-            best = int(masked.argmax())                             # winning anchor index
-            score = person_scores[best]
-
-            scale = 0 if best < self.n3 else (1 if best < self.n3 + self.n4 else 2)
-            layer = self.SCALE_LAYERS[scale] if self.auto else self.layer_idx
-            self.last_info = {"scale": self.SCALE_NAMES[scale], "layer": layer}
+            if pred.shape[-1] != sum((self.imgsz // d)**2 for d in (8,16,32)):
+                raise RuntimeError("Unexpected YOLOv8n candidate layout")
+            if match is None:
+                r = self.imgsz / max(h,w)
+                box = np.asarray(target_box)*r + [left,top,left,top]
+                match = match_anchor(pred[0,:5].detach().cpu().numpy(), box,
+                                     (left, top, left+nw, top+nh))
+            if match is None:
+                return None
+            best, overlap, confidence = match
+            scale, layer, connected = resolve_layer(best, self.imgsz,
+                                                   "auto" if self.auto else self.layer_idx)
+            self.last_info = dict(scale=scale, layer=layer, anchor=best, iou=overlap,
+                                  status="disconnected")
+            if confidence < 0.05:
+                self.last_info["status"] = "low_score"
+                return None
+            if not connected:
+                return None
+            score = pred[0, 4 + PERSON_CLASS_ID, best]
             acts_t = self._acts[layer]
-            grads = torch.autograd.grad(score, acts_t)[0]           # dscore / dA
+            grads = torch.autograd.grad(score, acts_t)[0]
 
         acts = acts_t.detach()
         weights = grads.mean(dim=(2, 3), keepdim=True)           # global-average-pooled grads
@@ -290,14 +246,11 @@ class YoloGradCAM:
         cam = cam[top:top + nh, left:left + nw]                  # drop letterbox padding
         cam = cv2.resize(cam, (w, h))
         cmax = cam.max()
-        if cmax > 1e-8:
-            return (cam / cmax).astype(np.float32)
-        if not self._warned_empty:  # an all-zero map is invisible, so say so once
-            print("[xai] WARNING: Grad-CAM map is all zeros (either no gradient reaches the chosen "
-                  "layer for the winning anchor, or the weighted sum is negative everywhere and "
-                  "the ReLU removes it). Try --cam-layer auto.")
-            self._warned_empty = True
-        return np.zeros((h, w), np.float32)
+        if not np.isfinite(cmax) or cmax <= 1e-8:
+            self.last_info["status"] = "empty_map"
+            return None
+        self.last_info["status"] = "ok"
+        return (cam / cmax).astype(np.float32)
 
 
 def overlay_heatmap(frame, cam, strength=0.6):
@@ -431,6 +384,8 @@ def draw_hud(frame, breach, fps, frame_idx, xai_active):
 # MAIN PIPELINE
 # ============================================================================
 def run(args):
+    if min(args.stride, args.xai_every) < 1:
+        raise ValueError("stride and xai-every must be positive")
     # ---- hardware / edge constraints ------------------------------------------------------
     device = args.device or ("cuda:0" if torch.cuda.is_available() else "cpu")
     if args.threads > 0:
@@ -486,26 +441,27 @@ def run(args):
 
     # ---- state ----------------------------------------------------------------------------
     last_boxes, last_breach = [], False     # reused on frames skipped by --stride
-    last_cam = None
+    breach_start = None
+    outcomes = Counter()
     det_time = xai_time = overlay_time = 0.0
     scale_counts = Counter()          # which detection scale/layer Grad-CAM used
     det_calls = 0
     fps_ema, idx = 0.0, 0
-    t_start = time.time()
+    t_start = time.perf_counter()
 
     try:
         while True:
             ok, frame = cap.read()
             if not ok or (args.max_frames and idx >= args.max_frames):
                 break
-            t_frame = time.time()
+            t_frame = time.perf_counter()
 
             # ---------------- MODULE 1: detection + zone test ----------------
             if idx % args.stride == 0:
-                t0 = time.time()
+                t0 = time.perf_counter()
                 res = det.predict(frame, imgsz=args.imgsz, conf=args.conf,
-                                  classes=[PERSON_CLASS_ID], device=device, verbose=False)[0]
-                det_time += time.time() - t0
+                                  rect=False, classes=[PERSON_CLASS_ID], device=device, verbose=False)[0]
+                det_time += time.perf_counter() - t0
                 det_calls += 1
                 boxes = res.boxes.xyxy.cpu().numpy() if len(res.boxes) else np.empty((0, 4))
                 confs = res.boxes.conf.cpu().numpy() if len(res.boxes) else np.empty((0,))
@@ -516,27 +472,33 @@ def run(args):
             breach = last_breach
 
             # ---------------- MODULE 2: Grad-CAM on breach only ----------------
-            # (computed every --xai-every breach frames; cached in between to save energy)
             xai_active = False
-            if breach:
-                if cam_engine is not None and (last_cam is None or stats["breach_frames"] % args.xai_every == 0):
-                    t0 = time.time()
-                    try:
-                        # explain the most confident person who is inside the zone
-                        target = max((b for b in last_boxes if b[2]), key=lambda b: b[1])[0]
-                        last_cam = cam_engine(frame, target)
-                        scale_counts[f"{cam_engine.last_info['scale']}/layer{cam_engine.last_info['layer']}"] += 1
-                        stats["xai_calls"] += 1
-                    except Exception as e:  # never let XAI crash the safety loop
-                        print(f"[xai] Grad-CAM failed: {e}")
-                        last_cam = None
-                    xai_time += time.time() - t0
-                if cam_engine is not None and last_cam is not None:
-                    t0 = time.time()
-                    frame = overlay_heatmap(frame, last_cam)
-                    overlay_time += time.time() - t0
-                    xai_active = True
+            if not breach:
+                breach_start = None
+            else:
                 stats["breach_frames"] += 1
+                if breach_start is None:
+                    breach_start = idx
+                if cam_engine is not None and explain_now(idx, args.stride, args.xai_every, breach_start):
+                    target = max((b for b in last_boxes if b[2]), key=lambda b: b[1])[0]
+                    t0 = time.perf_counter()
+                    stats["xai_calls"] += 1
+                    try:
+                        cam = cam_engine(frame, target)
+                        info = cam_engine.last_info
+                        outcomes[info["status"]] += 1
+                        if cam is not None:
+                            scale_counts[f"{info['scale']}/layer{info['layer']}"] += 1
+                    except Exception as exc:
+                        print(f"[xai] Grad-CAM failed: {exc}")
+                        outcomes["error"] += 1
+                        cam = None
+                    xai_time += time.perf_counter() - t0
+                    if cam is not None:
+                        t0 = time.perf_counter()
+                        frame = overlay_heatmap(frame, cam)
+                        overlay_time += time.perf_counter() - t0
+                        xai_active = True
 
             # ---------------- drawing ----------------
             draw_zone(frame, zone_pts, breach)
@@ -546,7 +508,7 @@ def run(args):
                 cv2.rectangle(frame, (x1, y1), (x2, y2), col, 2)
                 cv2.putText(frame, f"person {c:.2f}", (x1, max(y1 - 6, 12)),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 2)
-            dt = max(time.time() - t_frame, 1e-6)
+            dt = max(time.perf_counter() - t_frame, 1e-6)
             fps_ema = (1.0 / dt) if fps_ema == 0 else 0.9 * fps_ema + 0.1 * (1.0 / dt)
             draw_hud(frame, breach, fps_ema, idx, xai_active)
 
@@ -559,25 +521,29 @@ def run(args):
             idx += 1
             stats["frames"] = idx
     finally:
-        wall = time.time() - t_start
+        wall = time.perf_counter() - t_start
         telemetry.stop()
         telemetry.join(timeout=3)
         cap.release()
         writer.release()
-        cv2.destroyAllWindows()
+        if args.show:
+            cv2.destroyAllWindows()
 
         print("\n================ RUN SUMMARY ================")
         print(f"frames processed      : {idx}  in {wall:.1f}s  ({idx / max(wall, 1e-6):.1f} fps end-to-end)")
         if det_calls:
             print(f"detector latency      : {1000 * det_time / det_calls:.1f} ms/inference ({det_calls} calls)")
         print(f"breach frames         : {stats['breach_frames']}")
+        write_metadata(args.telemetry + ".run.json", args, device, stats=stats,
+                       zone=zone_pts, outcomes=dict(outcomes), seconds=wall,
+                       detection_s=det_time, attribution_s=xai_time, overlay_s=overlay_time)
         if scale_counts:
             print(f"Grad-CAM head/layer   : {dict(scale_counts)}")
         if stats["xai_calls"]:
             print(f"Grad-CAM cost         : {1000 * xai_time / stats['xai_calls']:.1f} ms/call "
                   f"({stats['xai_calls']} calls)")
         if stats["breach_frames"] and overlay_time:
-            print(f"Overlay cost          : {1000 * overlay_time / stats['breach_frames']:.1f} ms/breach frame "
+            print(f"Overlay cost          : {1000 * overlay_time / outcomes['ok']:.1f} ms/rendered map "
                   f"({overlay_time:.1f} s total)")
         print(f"output video          : {args.output}")
         print(f"telemetry             : {args.telemetry}")
@@ -587,8 +553,8 @@ def run(args):
 def parse_args():
     p = argparse.ArgumentParser(description="Safety Vision MVP: edge inference + Grad-CAM + telemetry")
     p.add_argument("--video", required=True, help="input MP4")
-    p.add_argument("--output", default="output_safety.mp4")
-    p.add_argument("--telemetry", default="telemetry_log.csv")
+    p.add_argument("--output", default="output_v2.mp4")
+    p.add_argument("--telemetry", default="telemetry_v2.csv")
     p.add_argument("--weights", default=DEFAULT_WEIGHTS)
     p.add_argument("--zone", default=None, help='polygon "x1,y1;x2,y2;x3,y3;..." in original-frame pixels')
     p.add_argument("--mode", choices=["bbox", "foot"], default="bbox",

@@ -2,7 +2,7 @@
 """
 XAI faithfulness evaluation: deletion / insertion curves for the Safety Vision Grad-CAM
 =======================================================================================
-Companion to main.py (Bordeaux semester: XAII - "evaluation metrics computation").
+Evaluate the person score separately from the zone-entry rule.
 
 QUESTION ANSWERED
     "Do the pixels a heatmap marks as important actually drive the model's person score?"
@@ -14,31 +14,25 @@ METHOD (Petsiuk et al., RISE, BMVC 2018)
                     A faithful map makes the score collapse fast  -> LOWER AUC is better.
       3. INSERTION: start from a blurred frame, restore the top-k% cells, re-run the detector.
                     A faithful map makes the score recover fast   -> HIGHER AUC is better.
-    The score is the best 'person' confidence among anchors whose predicted centre lies inside
-    the breaching person's original box (same target as the heatmap), divided by its value on
-    the untouched frame, so curves from different frames are comparable (1.0 = unchanged).
+    Match by IoU on the intact frame, then hold the raw person index fixed.
+    Disconnected, unmatched and empty maps have no AUC. Compare on shared valid frames.
 
-COMPARED MAPS
     gradcam_layer15 / 18 / 21 : Grad-CAM from those YOLOv8n layers (main.py implementation)
     gradcam_auto              : head-matched Grad-CAM (layer chosen from the winning detection scale)
-    box_prior_oracle          : Gaussian blob on the person's box. It "knows" where the person is
-                                without looking at the model, so it is the bar a real
-                                explanation should clear or approach.
-    random                    : random cell order (averaged over several seeds). Anything not
-                                clearly better than this is not informative.
+    box_prior_oracle          : Gaussian centered on the known box. This reference has
+                                privileged location information and sets no pass threshold.
+    random                    : mean over random cell orders for comparison.
 
 LOCATION METRIC (Grad-CAM rows only)
     heat_in_box  = share of the heatmap's total mass lying inside the breaching person's box.
     box_area_frac = share of the frame that box covers (what a perfectly uniform map would give).
-    heat_in_box / box_area_frac > 1 means the map concentrates on the person more than chance.
+    heat_in_box / box_area_frac > 1 means the map concentrates on the person more than a uniform map would.
 
 OUTPUTS (in --outdir)
     xai_eval_per_frame.csv, xai_eval_summary.csv, xai_eval_curves.csv
 
 USAGE
     python evaluate_xai.py --video factory_720.mp4 --zone "x1,y1;x2,y2;..." --mode foot
-    (If your pipeline file is still called test.py, add:  --module test
-     Renaming it to main.py is cleaner; a module called "test" clashes with a Python stdlib name.)
 """
 
 import argparse
@@ -48,6 +42,7 @@ import os
 import sys
 import time
 
+from protocol import match_anchor, summarize, write_metadata
 import cv2
 import numpy as np
 import torch
@@ -98,13 +93,12 @@ def box_prior_map(box_c, S):
 # Scoring: person confidence for the breaching person, batched, no gradients
 # ----------------------------------------------------------------------------
 class PersonScorer:
-    def __init__(self, net, device, box_c, person_id, batch):
-        self.net, self.device, self.box_c = net, device, box_c
+    def __init__(self, net, device, anchor, person_id, batch):
+        self.net, self.device, self.anchor = net, device, anchor
         self.person_id, self.batch = person_id, batch
 
     @torch.no_grad()
     def __call__(self, imgs_bgr):  # uint8 array (B, S, S, 3)
-        x1, y1, x2, y2 = self.box_c
         outs = []
         for i in range(0, len(imgs_bgr), self.batch):
             chunk = np.ascontiguousarray(imgs_bgr[i:i + self.batch][..., ::-1])  # BGR -> RGB
@@ -112,10 +106,7 @@ class PersonScorer:
                  .float().div_(255.0).to(self.device))
             out = self.net(x)
             pred = out[0] if isinstance(out, (list, tuple)) else out  # (B, 4+nc, anchors)
-            cx, cy = pred[:, 0], pred[:, 1]
-            inside = (cx >= x1) & (cx <= x2) & (cy >= y1) & (cy <= y2)
-            sc = torch.where(inside, pred[:, 4 + self.person_id], torch.zeros_like(cx))
-            outs.append(sc.max(dim=1).values.cpu().numpy())
+            outs.append(pred[:, 4 + self.person_id, self.anchor].cpu().numpy())
         return np.concatenate(outs)
 
 
@@ -159,7 +150,7 @@ def collect_breach_frames(args, pipe, det, device):
         if idx % args.scan_stride or idx - last < args.min_gap:
             continue
         res = det.predict(frame, imgsz=args.imgsz, conf=args.conf,
-                          classes=[pipe.PERSON_CLASS_ID], device=device, verbose=False)[0]
+                          rect=False, classes=[pipe.PERSON_CLASS_ID], device=device, verbose=False)[0]
         if not len(res.boxes):
             continue
         boxes = res.boxes.xyxy.cpu().numpy()
@@ -213,40 +204,48 @@ def main():
         canvas = to_canvas(frame, S, params, GRAY)
         blurred = cv2.GaussianBlur(canvas, (0, 0), S / 25.0)
         box_c = (target[0] * r + left, target[1] * r + top, target[2] * r + left, target[3] * r + top)
-        scorer = PersonScorer(net, device, box_c, pipe.PERSON_CLASS_ID, args.batch)
-
-        s0 = float(scorer(canvas[None])[0])
-        if s0 < 0.05:
-            print(f"[eval] frame {fidx}: score {s0:.3f} too low on the letterboxed frame, skipped")
-            continue
-
+        with torch.no_grad():
+            x = torch.from_numpy(np.ascontiguousarray(canvas[..., ::-1])).permute(2,0,1)
+            output = net(x.contiguous().float().div_(255).unsqueeze(0).to(device))
+            pred = output[0] if isinstance(output, (tuple, list)) else output
+            match = match_anchor(pred[0, :5].cpu().numpy(), box_c,
+                                 (left, top, left+params[4], top+params[3]))
+        anchor, overlap, s0 = match if match else ("", "", "")
         # box geometry for the location metric and the scale analysis
         bx1, by1 = max(int(round(target[0])), 0), max(int(round(target[1])), 0)
         bx2, by2 = min(int(round(target[2])), w), min(int(round(target[3])), h)
         box_area_frac = round(max(bx2 - bx1, 0) * max(by2 - by1, 0) / float(w * h), 4)
         box_h_net = round(float((target[3] - target[1]) * r), 1)  # person height in network pixels
 
-        def record(method, d_auc, i_auc, y_del, y_ins, empty=0, heat_in_box="",
-                   winning_scale="", layer_used=""):
+        def record(method, d_auc="", i_auc="", y_del=None, y_ins=None, status="ok",
+                   heat_in_box="", info=None):
+            info = info or {}
             rows.append(dict(frame=fidx, method=method, deletion_auc=d_auc, insertion_auc=i_auc,
-                             empty_map=empty, heat_in_box=heat_in_box, box_area_frac=box_area_frac,
-                             box_height_net_px=box_h_net, winning_scale=winning_scale,
-                             layer_used=layer_used))
-            curves.setdefault((method, "deletion"), []).append(y_del)
-            curves.setdefault((method, "insertion"), []).append(y_ins)
+                             status=status, empty_map=int(status=="empty_map"),
+                             heat_in_box=heat_in_box, box_area_frac=box_area_frac,
+                             box_height_net_px=box_h_net, winning_scale=info.get("scale", ""),
+                             layer_used=info.get("layer", ""), anchor=anchor, match_iou=overlap,
+                             intact_score=s0, target_xyxy=" ".join(map(str, target))))
+            if status == "ok":
+                curves.setdefault((method, "deletion"), []).append(y_del)
+                curves.setdefault((method, "insertion"), []).append(y_ins)
 
-        # --- Grad-CAM: one engine per fixed layer, plus the head-matched "auto" engine ---
-        for l in layers:
-            cam = engines[l](frame, target)                      # (h, w) in [0, 1]
-            empty = int(cam.max() <= 0)
+        names = {l: "gradcam_auto" if l == "auto" else f"gradcam_layer{l}" for l in layers}
+        if match is None or s0 < 0.05:
+            for name in [*names.values(), "box_prior_oracle", "random"]:
+                record(name, status="no_match" if match is None else "low_score")
+            continue
+        scorer = PersonScorer(net, device, anchor, pipe.PERSON_CLASS_ID, args.batch)
+        for l, name in names.items():
+            cam = engines[l](frame, target, match=match)
             info = engines[l].last_info
-            total = float(cam.sum())
-            heat = round(float(cam[by1:by2, bx1:bx2].sum()) / total, 4) if total > 0 else ""
-            name = "gradcam_auto" if l == "auto" else f"gradcam_layer{l}"
+            if cam is None:
+                record(name, status=info["status"], info=info)
+                continue
+            heat = float(cam[by1:by2, bx1:bx2].sum()) / float(cam.sum())
             order = order_from_map(to_canvas(cam, S, params, 0.0), cell_id, counts, n_cells)
             record(name, *run_curves(scorer, canvas, blurred, cell_id, order, ms, s0),
-                   empty=empty, heat_in_box=heat, winning_scale=info.get("scale", ""),
-                   layer_used=info.get("layer", ""))
+                   heat_in_box=heat, info=info)
 
         # --- oracle box prior ---
         order = order_from_map(box_prior_map(box_c, S), cell_id, counts, n_cells)
@@ -273,22 +272,7 @@ def main():
         wr.writerows(rows)
 
     # ---------------- summary ----------------
-    methods = list(dict.fromkeys(r["method"] for r in rows))
-    summary = []
-    for m in methods:
-        d = np.array([r["deletion_auc"] for r in rows if r["method"] == m])
-        i = np.array([r["insertion_auc"] for r in rows if r["method"] == m])
-        e = sum(r["empty_map"] for r in rows if r["method"] == m)
-        loc = [r for r in rows if r["method"] == m and r["heat_in_box"] != ""]
-        heat_m = float(np.mean([r["heat_in_box"] for r in loc])) if loc else ""
-        area_m = float(np.mean([r["box_area_frac"] for r in loc])) if loc else ""
-        enrich = heat_m / area_m if loc and area_m else ""
-        summary.append(dict(method=m, n_frames=len(d),
-                            deletion_auc_mean=d.mean(), deletion_auc_std=d.std(ddof=1) if len(d) > 1 else 0.0,
-                            insertion_auc_mean=i.mean(), insertion_auc_std=i.std(ddof=1) if len(i) > 1 else 0.0,
-                            ins_minus_del=(i - d).mean(), empty_maps=e,
-                            heat_in_box_mean=heat_m, box_area_frac_mean=area_m, enrichment=enrich))
-    summary.sort(key=lambda s: -s["ins_minus_del"])
+    summary = summarize(rows)
     p2 = os.path.join(args.outdir, "xai_eval_summary.csv")
     with open(p2, "w", newline="") as f:
         wr = csv.DictWriter(f, fieldnames=list(summary[0].keys()))
@@ -305,31 +289,12 @@ def main():
             for frac, v in zip(ms / n_cells, mean_curve):
                 wr.writerow([m, kind, round(float(frac), 4), round(float(v), 4)])
 
-    print("\n=========== XAI FAITHFULNESS (mean +- std over frames) ===========")
-    print(f"{'method':<18}{'deletion AUC (low=good)':<25}{'insertion AUC (high=good)':<27}"
-          f"{'ins-del':<9}{'empty':<7}{'heat in box':<13}{'enrichment'}")
-    for s_ in summary:
-        heat = f"{s_['heat_in_box_mean']:.2f}" if s_["heat_in_box_mean"] != "" else "-"
-        enr = f"x{s_['enrichment']:.1f}" if s_["enrichment"] != "" else "-"
-        print(f"{s_['method']:<18}"
-              + f"{s_['deletion_auc_mean']:.3f} +- {s_['deletion_auc_std']:.3f}".ljust(25)
-              + f"{s_['insertion_auc_mean']:.3f} +- {s_['insertion_auc_std']:.3f}".ljust(27)
-              + f"{s_['ins_minus_del']:+.3f}".ljust(9) + f"{s_['empty_maps']}".ljust(7)
-              + heat.ljust(13) + enr)
-    print(f"frames evaluated: {summary[0]['n_frames']}  |  grid {G}x{G}  |  {len(ms) - 1} steps  |  imgsz {S}")
-    auto_rows = [r for r in rows if r["method"] == "gradcam_auto"]
-    if auto_rows:
-        print("head-matched layer choice (winning detection scale -> layer, mean person height in net px):")
-        for sc in ("P3", "P4", "P5"):
-            sub = [r for r in auto_rows if r["winning_scale"] == sc]
-            if sub:
-                print(f"  {sc}: {len(sub)} frames, layer {sub[0]['layer_used']}, "
-                      f"mean person height {np.mean([r['box_height_net_px'] for r in sub]):.0f}px")
-    print(f"files: {p1}, {p2}, {p3}")
-    print("Read it as: a map is informative if it beats 'random'; it matches the model well if it")
-    print("approaches or beats 'box_prior_oracle'. With ~15 frames from ONE video, differences smaller")
-    print("than the std are not evidence. Report mean +- std and the number of frames.")
-    print("==================================================================")
+    write_metadata(os.path.join(args.outdir, "evaluation.run.json"), args, device,
+                   selected_frames=[int(f[0]) for f in frames])
+    for row in summary:
+        print(row["method"], "valid", row["n_frames"], "/", row["attempted"],
+              "ins-del", row["ins_minus_del"] if row["n_frames"] else "unavailable")
+    print("Compare methods on shared valid frames. Check coverage before interpreting means.")
 
 
 def parse_args():
@@ -353,7 +318,7 @@ def parse_args():
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--threads", type=int, default=0)
     p.add_argument("--device", default=None)
-    p.add_argument("--outdir", default=".")
+    p.add_argument("--outdir", default="runs/eval_v2")
     return p.parse_args()
 
 
