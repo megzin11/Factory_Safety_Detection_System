@@ -153,7 +153,7 @@ class TelemetryLogger(threading.Thread):
 
 
 # ============================================================================
-# MODULE 2 - XAII LAYER: Grad-CAM FOR YOLOv8
+# MODULE 2 - EXPLAINABILITY: Grad-CAM FOR YOLOv8
 # ============================================================================
 class YoloGradCAM:
     """
