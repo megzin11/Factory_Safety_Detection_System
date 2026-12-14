@@ -6,6 +6,12 @@ I built a CPU-only prototype that detects people with YOLOv8n and flags entries 
 
 [Inspect the results](docs/findings.md) · [Check the numbers](docs/check_results.py) · [Replay diagnostics](DIAGNOSTICS.md)
 
+| YOLOv8n detection · Video 4, frame 30 | Grad-CAM · Layer 21 |
+|---|---|
+| ![Selected person marked in cyan](docs/v4-f30-box.png) | ![Heatmap over the person and machinery](docs/v4-f30-cam.png) |
+
+These examples use [Pexels stock footage](https://www.pexels.com/license/). I masked faces for display after inference. The scenes illustrate model behavior. No actual safety incident or endorsement is implied.
+
 ![Video 4 frame 30. During insertion, the original proposal stayed near zero at 30 percent restoration while the strongest in-box proposal recovered almost completely.](docs/target-switch.png)
 
 ## What changed when I fixed the target?
@@ -13,6 +19,15 @@ I built a CPU-only prototype that detects people with YOLOv8n and flags entries 
 A detector can produce several boxes for one person. I matched the selected box to a raw prediction in the intact image and kept its index fixed across layers and perturbations. I also scored the same perturbed images using the strongest person prediction whose centre fell inside the original box.
 
 On video 4, frame 30, the dynamic rule picked a different index at **34 of 38** intermediate steps. Changing indices can mean another box for the same person. The experiment cannot establish whether the person's identity changed.
+
+## Where did the heatmap fall?
+
+| Selected detection | Automatic Grad-CAM · Layer 18 |
+|---|---|
+| ![Video 2 frame 70 detection](docs/v2-f70-box.png) Video 2, frame 70 | ![Heat concentrated inside the box](docs/v2-f70-cam.png) **95.4%** of heatmap mass inside the box |
+| ![Video 4 frame 180 detection](docs/v4-f180-box.png) Video 4, frame 180 | ![Heat concentrated outside the box](docs/v4-f180-cam.png) **4.4%** of heatmap mass inside the box |
+
+These two selected frames show how much localization can vary even at the same layer. Overlap alone cannot tell us what caused the detection. See the [replay discrepancy on frame 180](docs/findings.md#reproducibility-and-open-issues).
 
 ## How often could each layer produce a map?
 
