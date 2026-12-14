@@ -2,7 +2,7 @@
 """
 XAI faithfulness evaluation: deletion / insertion curves for the Safety Vision Grad-CAM
 =======================================================================================
-Companion to main.py (Bordeaux semester: XAII - "evaluation metrics computation").
+Evaluate the person score separately from the zone-entry rule.
 
 QUESTION ANSWERED
     "Do the pixels a heatmap marks as important actually drive the model's person score?"
@@ -19,24 +19,20 @@ METHOD (Petsiuk et al., RISE, BMVC 2018)
 
     gradcam_layer15 / 18 / 21 : Grad-CAM from those YOLOv8n layers (main.py implementation)
     gradcam_auto              : head-matched Grad-CAM (layer chosen from the winning detection scale)
-    box_prior_oracle          : Gaussian blob on the person's box. It "knows" where the person is
-                                without looking at the model, so it is the bar a real
-                                explanation should clear or approach.
-    random                    : random cell order (averaged over several seeds). Anything not
-                                clearly better than this is not informative.
+    box_prior_oracle          : Gaussian centered on the known box. This reference has
+                                privileged location information and sets no pass threshold.
+    random                    : mean over random cell orders for comparison.
 
 LOCATION METRIC (Grad-CAM rows only)
     heat_in_box  = share of the heatmap's total mass lying inside the breaching person's box.
     box_area_frac = share of the frame that box covers (what a perfectly uniform map would give).
-    heat_in_box / box_area_frac > 1 means the map concentrates on the person more than chance.
+    heat_in_box / box_area_frac > 1 means the map concentrates on the person more than a uniform map would.
 
 OUTPUTS (in --outdir)
     xai_eval_per_frame.csv, xai_eval_summary.csv, xai_eval_curves.csv
 
 USAGE
     python evaluate_xai.py --video factory_720.mp4 --zone "x1,y1;x2,y2;..." --mode foot
-    (If your pipeline file is still called test.py, add:  --module test
-     Renaming it to main.py is cleaner; a module called "test" clashes with a Python stdlib name.)
 """
 
 import argparse

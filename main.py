@@ -2,22 +2,14 @@
 """
 Safety Vision MVP  --  fixed-camera exclusion-zone monitoring
 =============================================================
-Portfolio project for the IPCVAI Erasmus Mundus Master.
+This independent prototype combines three components.
 
-Three modules run together on one MP4 file:
-
-  Module 1  Edge inference     YOLOv8-nano + OpenCV, polygon exclusion zone, BREACH state.
-            (Madrid semester: low-resource inference, memory/compute bottlenecks)
-
-  Module 2  XAII layer         Grad-CAM taken from the last conv block feeding the YOLO head,
-            computed only on BREACH frames and overlaid on the output video.
-            (Bordeaux semester: explainable AI for images)
-
-  Module 3  Telemetry          Background thread, 1 Hz, CPU / RAM / GPU -> telemetry_log.csv.
-            (Bordeaux semester: AI & sustainability, energy / carbon modelling)
-
-Everything is synchronous and single-process except the telemetry thread, which is
-the only place concurrency is genuinely needed (sampling must not depend on frame rate).
+1. YOLOv8n detects people and a polygon rule checks for zone entry.
+2. Grad-CAM explains the matched person score on selected breach frames.
+   By default the detection scale determines the layer. Disconnected
+   gradients and empty maps produce no overlay.
+3. A background thread samples system utilization for energy estimates.
+   The default telemetry file is telemetry_v2.csv.
 
 Typical usage
 -------------
